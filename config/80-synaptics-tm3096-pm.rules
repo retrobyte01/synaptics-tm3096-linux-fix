@@ -1,0 +1,4 @@
+# Keep the Intel DesignWare I2C controller (808622C1:00) and I2C touchpad
+# device (i2c-DLL06AC:00) awake instead of runtime-suspending.
+ACTION=="add|change|bind", SUBSYSTEM=="platform", KERNEL=="808622C1:00", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change|bind", SUBSYSTEM=="i2c", KERNEL=="i2c-DLL06AC:00", TEST=="power/control", ATTR{power/control}="on"

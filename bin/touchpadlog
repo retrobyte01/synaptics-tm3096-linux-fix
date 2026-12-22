@@ -1,0 +1,463 @@
+#!/usr/bin/env bash
+# touchpadlog - Touchpad & I2C/PS2 power-management diagnostic logger for Linux
+# Tailored for Synaptics TM3096-001 (PS/2 SYN060C + I2C HID DLL06AC:00 / 808622C1:00)
+
+set -uo pipefail
+shopt -s nullglob
+
+LOG_DIR="${TOUCHPADLOG_DIR:-$HOME/.local/state/touchpadlog}"
+STATUS_TAG="fail"
+USER_NOTE=""
+USE_SUDO=0
+ACTION="collect"
+
+usage() {
+  cat <<'EOF'
+Usage: touchpadlog [OPTIONS]
+
+Log touchpad driver, I2C/PS2 sysfs, power management, input, and kernel logs
+for Synaptics TM3096-001 (DLL06AC:00 / SYN060C) and compatible Linux laptops.
+
+Options:
+  -w, --working         Save snapshot tagged as "working" (baseline for comparison)
+  -m, --note TEXT       Attach a note (e.g. -m "stopped after suspend")
+  -o, --out DIR         Save logs into DIR (default: ~/.local/state/touchpadlog)
+      --sudo            Also collect root-only info (dmesg, devices_deferred)
+  -l, --list            List saved log files
+      --latest          Print the latest log file to stdout
+  -d, --diff            Compare latest fail log against latest working log (or last 2 logs)
+  -W, --watch           Live-watch kernel touchpad/power logs until Ctrl+C
+  -h, --help            Show this help message
+
+Examples:
+  touchpadlog
+  touchpadlog -m "dead on boot on battery"
+  touchpadlog --working -m "fresh reboot baseline"
+  touchpadlog --diff
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -w|--working)
+      STATUS_TAG="working"
+      shift
+      ;;
+    -m|--note)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires an argument" >&2
+        exit 2
+      fi
+      USER_NOTE="$2"
+      shift 2
+      ;;
+    -o|--out)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires an argument" >&2
+        exit 2
+      fi
+      LOG_DIR="$2"
+      shift 2
+      ;;
+    --sudo)
+      USE_SUDO=1
+      shift
+      ;;
+    -l|--list)
+      ACTION="list"
+      shift
+      ;;
+    --latest)
+      ACTION="latest"
+      shift
+      ;;
+    -d|--diff)
+      ACTION="diff"
+      shift
+      ;;
+    -W|--watch)
+      ACTION="watch"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+section() {
+  printf '\n================================================================================\n'
+  printf '## %s\n' "$1"
+  printf '================================================================================\n'
+}
+
+read_attr() {
+  local path="$1"
+  if [[ -L "$path" ]]; then
+    readlink -f "$path" 2>/dev/null || readlink "$path" 2>/dev/null || echo "<unreadable-link>"
+  elif [[ -r "$path" && -f "$path" ]]; then
+    tr '\0' ' ' < "$path" 2>/dev/null | sed 's/[[:space:]]*$//' || echo "<unreadable>"
+  else
+    echo "<missing/unreadable>"
+  fi
+}
+
+count_matches() {
+  local pattern="$1"
+  local file="${2:-}"
+  local count
+  if [[ -n "$file" ]]; then
+    count="$(grep -ciE "$pattern" "$file" 2>/dev/null || true)"
+  else
+    count="$(grep -ciE "$pattern" 2>/dev/null || true)"
+  fi
+  echo "${count:-0}"
+}
+
+dump_sysfs_dir() {
+  local dir="$1"
+  local label="${2:-$dir}"
+  echo "--- $label ($dir) ---"
+  if [[ ! -e "$dir" ]]; then
+    echo "  <not present>"
+    return
+  fi
+
+  local real_dir
+  real_dir="$(readlink -f "$dir" 2>/dev/null || echo "$dir")"
+  echo "  realpath: $real_dir"
+
+  local link_name
+  for link_name in driver subsystem firmware_node; do
+    if [[ -L "$dir/$link_name" ]]; then
+      echo "  $link_name -> $(readlink "$dir/$link_name" 2>/dev/null)"
+    fi
+  done
+
+  local f base
+  for f in "$dir"/*; do
+    base="$(basename "$f")"
+    case "$base" in
+      driver|subsystem|firmware_node|power|input|id|uevent) continue ;;
+    esac
+    if [[ -f "$f" && -r "$f" && ! -L "$f" ]]; then
+      printf '  %s: %s\n' "$base" "$(read_attr "$f")"
+    elif [[ -L "$f" ]]; then
+      printf '  %s -> %s\n' "$base" "$(readlink "$f" 2>/dev/null)"
+    fi
+  done
+
+  if [[ -r "$dir/uevent" ]]; then
+    echo "  [uevent]"
+    sed 's/^/    /' "$dir/uevent" 2>/dev/null || true
+  fi
+
+  if [[ -d "$dir/power" ]]; then
+    echo "  [power]"
+    for f in "$dir/power"/*; do
+      base="$(basename "$f")"
+      if [[ -f "$f" && -r "$f" ]]; then
+        printf '    %s: %s\n' "$base" "$(read_attr "$f")"
+      fi
+    done
+  fi
+}
+
+list_logs() {
+  if [[ ! -d "$LOG_DIR" ]]; then
+    echo "No logs directory yet: $LOG_DIR"
+    return 0
+  fi
+  local files=("$LOG_DIR"/*.log)
+  if [[ ${#files[@]} -eq 0 ]]; then
+    echo "No log files in $LOG_DIR"
+    return 0
+  fi
+  ls -lh --time-style=long-iso "$LOG_DIR"/*.log
+}
+
+show_latest() {
+  local files=("$LOG_DIR"/*.log)
+  if [[ ${#files[@]} -eq 0 ]]; then
+    echo "No log files in $LOG_DIR" >&2
+    exit 1
+  fi
+  local latest
+  latest="$(ls -1t "$LOG_DIR"/*.log | head -n 1)"
+  echo "Latest log: $latest" >&2
+  cat "$latest"
+}
+
+diff_logs() {
+  local files=("$LOG_DIR"/*.log)
+  if [[ ${#files[@]} -lt 2 ]]; then
+    echo "Need at least 2 logs in $LOG_DIR to diff." >&2
+    exit 1
+  fi
+
+  local fail_log working_log
+  fail_log="$(ls -1t "$LOG_DIR"/fail_*.log 2>/dev/null | head -n 1 || true)"
+  working_log="$(ls -1t "$LOG_DIR"/working_*.log 2>/dev/null | head -n 1 || true)"
+
+  if [[ -n "$fail_log" && -n "$working_log" ]]; then
+    echo "Comparing working baseline vs latest failure:"
+    echo "  working: $working_log"
+    echo "  fail:    $fail_log"
+    diff -u "$working_log" "$fail_log" || true
+  else
+    local f1 f2
+    f2="$(ls -1t "$LOG_DIR"/*.log | sed -n '1p')"
+    f1="$(ls -1t "$LOG_DIR"/*.log | sed -n '2p')"
+    echo "Comparing last two logs:"
+    echo "  older: $f1"
+    echo "  newer: $f2"
+    diff -u "$f1" "$f2" || true
+  fi
+}
+
+watch_mode() {
+  mkdir -p "$LOG_DIR"
+  local ts out_file
+  ts="$(date +%Y%m%d_%H%M%S)"
+  out_file="$LOG_DIR/watch_${ts}.log"
+  echo "Watching kernel touchpad/I2C/PS2/PM events -> $out_file"
+  echo "Press Ctrl+C to stop."
+
+  {
+    echo "# touchpadlog watch started at $(date -Is)"
+    echo "# kernel: $(uname -a)"
+    echo "# initial serio1/i2c-DLL06AC:00/808622C1:00 status:"
+    for p in /sys/bus/serio/devices/serio1/power/runtime_status \
+             /sys/bus/i2c/devices/i2c-DLL06AC:00/power/runtime_status \
+             /sys/devices/pci0000:00/808622C1:00/power/runtime_status; do
+      [[ -e "$p" ]] && echo "  $p = $(read_attr "$p")"
+    done
+    echo "--- live journalctl -k ---"
+  } > "$out_file"
+
+  journalctl -k -f -n 20 --no-pager \
+    | grep --line-buffered -iE "touchpad|synaptics|tm3096|psmouse|serio|i8042|i2c|hid|dll06ac|808622c1|atml2000|syn060c|pinctrl|cherryview|suspend|resume|PM:|power" \
+    | tee -a "$out_file"
+}
+
+collect_snapshot() {
+  mkdir -p "$LOG_DIR"
+  local ts log_file
+  ts="$(date +%Y%m%d_%H%M%S)"
+  log_file="$LOG_DIR/${STATUS_TAG}_${ts}.log"
+
+  local serio1_drv="none"
+  [[ -L /sys/bus/serio/devices/serio1/driver ]] && serio1_drv="$(basename "$(readlink /sys/bus/serio/devices/serio1/driver)")"
+
+  local i2c_tp_drv="none"
+  local i2c_tp_path=""
+  for d in /sys/bus/i2c/devices/i2c-DLL* /sys/bus/i2c/devices/i2c-SYN* /sys/bus/i2c/devices/i2c-ELAN* /sys/bus/i2c/devices/i2c-ATML*; do
+    if [[ -e "$d" ]]; then
+      i2c_tp_path="$d"
+      if [[ -L "$d/driver" ]]; then
+        i2c_tp_drv="$(basename "$(readlink "$d/driver")")"
+      fi
+      break
+    fi
+  done
+
+  local i2c_ctrl_drv="none"
+  local i2c_ctrl_pm_ctrl="n/a"
+  local i2c_ctrl_pm_stat="n/a"
+  if [[ -e /sys/devices/pci0000:00/808622C1:00 ]]; then
+    [[ -L /sys/devices/pci0000:00/808622C1:00/driver ]] && i2c_ctrl_drv="$(basename "$(readlink /sys/devices/pci0000:00/808622C1:00/driver)")"
+    i2c_ctrl_pm_ctrl="$(read_attr /sys/devices/pci0000:00/808622C1:00/power/control)"
+    i2c_ctrl_pm_stat="$(read_attr /sys/devices/pci0000:00/808622C1:00/power/runtime_status)"
+  fi
+
+  local input_tp_count
+  input_tp_count="$(count_matches 'touchpad|synaptics|tm3096|dll06ac' /proc/bus/input/devices)"
+
+  local ac_online="unknown"
+  for ps in /sys/class/power_supply/AC /sys/class/power_supply/ADP*; do
+    if [[ -r "$ps/online" ]]; then
+      ac_online="$(read_attr "$ps/online")"
+      break
+    fi
+  done
+  local bat_status="unknown" bat_cap="unknown"
+  for bat in /sys/class/power_supply/BAT*; do
+    if [[ -d "$bat" ]]; then
+      bat_status="$(read_attr "$bat/status")"
+      bat_cap="$(read_attr "$bat/capacity")%"
+      break
+    fi
+  done
+  local power_prof="n/a"
+  command -v powerprofilesctl >/dev/null 2>&1 && power_prof="$(powerprofilesctl get 2>/dev/null || echo n/a)"
+
+  local i2c_err_count="0"
+  if command -v journalctl >/dev/null 2>&1; then
+    i2c_err_count="$(journalctl -k -b --no-pager 2>/dev/null | count_matches 'lost arbitration|controller timed out|i2c_hid.*(error|fail|timeout)|psmouse.*(failed|lost sync|reconnect)|serio.*error')"
+  fi
+
+  {
+    echo "touchpadlog snapshot"
+    echo "Timestamp     : $(date -Is)"
+    echo "Tag           : $STATUS_TAG"
+    [[ -n "$USER_NOTE" ]] && echo "Note          : $USER_NOTE"
+    echo "Host          : $(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo unknown)"
+    echo "Uptime        : $(uptime -p 2>/dev/null || cat /proc/uptime)"
+    echo "Kernel        : $(uname -a)"
+
+    section "QUICK SUMMARY"
+    echo "Input touchpad entries (/proc/bus/input/devices): $input_tp_count"
+    echo "serio1 driver       : $serio1_drv (pm control=$(read_attr /sys/bus/serio/devices/serio1/power/control), status=$(read_attr /sys/bus/serio/devices/serio1/power/runtime_status))"
+    if [[ -n "$i2c_tp_path" ]]; then
+      echo "I2C touchpad device : $(basename "$i2c_tp_path") driver=$i2c_tp_drv waiting_for_supplier=$(read_attr "$i2c_tp_path/waiting_for_supplier") (pm control=$(read_attr "$i2c_tp_path/power/control"), status=$(read_attr "$i2c_tp_path/power/runtime_status"))"
+    else
+      echo "I2C touchpad device : <none found under /sys/bus/i2c/devices>"
+    fi
+    echo "I2C controller      : 808622C1:00 driver=$i2c_ctrl_drv (pm control=$i2c_ctrl_pm_ctrl, status=$i2c_ctrl_pm_stat)"
+    echo "Power state         : AC_online=$ac_online BAT=$bat_status ($bat_cap) profile=$power_prof"
+    echo "Kernel error matches: $i2c_err_count"
+
+    section "SYSTEM, BOOT & POWER ENVIRONMENT"
+    echo "--- /etc/os-release ---"
+    cat /etc/os-release 2>/dev/null || true
+    echo "--- /proc/cmdline ---"
+    cat /proc/cmdline 2>/dev/null || true
+    if command -v journalctl >/dev/null 2>&1; then
+      echo "--- recent boots ---"
+      journalctl --list-boots -n 5 --no-pager 2>&1 || true
+    fi
+    echo "--- power_supply ---"
+    for ps in /sys/class/power_supply/*; do
+      echo "  $ps:"
+      for attr in type online status capacity present; do
+        [[ -r "$ps/$attr" ]] && printf '    %s: %s\n' "$attr" "$(read_attr "$ps/$attr")"
+      done
+    done
+    echo "--- power profile & daemons ---"
+    echo "  powerprofilesctl: $power_prof"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl list-units --type=service --state=running --no-pager 2>/dev/null \
+        | grep -iE "tlp|power|tuned|thermal|upower|acpid|laptop|udev" || true
+    fi
+
+    section "KERNEL MODULES & PARAMETERS"
+    echo "--- lsmod (input / i2c / serio / pinctrl) ---"
+    lsmod 2>/dev/null | grep -iE "^Module|psmouse|i8042|serio|synaptics|i2c|hid|rmi|elan|alps|pinctrl|gpio|wmi" || true
+    echo "--- module parameters ---"
+    for mod in psmouse i8042 i2c_hid i2c_hid_acpi i2c_designware_core i2c_designware_platform hid_rmi; do
+      if [[ -d "/sys/module/$mod/parameters" ]]; then
+        echo "  [$mod]"
+        for p in "/sys/module/$mod/parameters"/*; do
+          [[ -r "$p" ]] && printf '    %s = %s\n' "$(basename "$p")" "$(read_attr "$p")"
+        done
+      fi
+    done
+
+    section "INPUT DEVICES & COMPOSITOR VIEW"
+    echo "--- /proc/bus/input/devices ---"
+    cat /proc/bus/input/devices 2>/dev/null || true
+    echo "--- /dev/input/by-path & by-id ---"
+    ls -la /dev/input/by-path/ /dev/input/by-id/ 2>/dev/null || true
+    if command -v hyprctl >/dev/null 2>&1; then
+      echo "--- hyprctl devices ---"
+      hyprctl devices 2>&1 || true
+    fi
+    if command -v swaymsg >/dev/null 2>&1 && [[ -n "${SWAYSOCK:-}" ]]; then
+      echo "--- swaymsg -t get_inputs ---"
+      swaymsg -t get_inputs 2>&1 || true
+    fi
+    if command -v xinput >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
+      echo "--- xinput list ---"
+      xinput list 2>&1 || true
+    fi
+    if command -v libinput >/dev/null 2>&1; then
+      echo "--- libinput list-devices ---"
+      libinput list-devices 2>&1 || true
+    fi
+
+    section "SERIO (PS/2) DEVICES & POWER MANAGEMENT"
+    for d in /sys/bus/serio/devices/*; do
+      dump_sysfs_dir "$d" "serio/$(basename "$d")"
+    done
+
+    section "I2C DEVICES, CONTROLLERS & ACPI STATUS"
+    for d in /sys/bus/i2c/devices/i2c-DLL* /sys/bus/i2c/devices/i2c-SYN* /sys/bus/i2c/devices/i2c-ELAN* /sys/bus/i2c/devices/i2c-ATML* /sys/bus/i2c/devices/i2c-0 /sys/devices/pci0000:00/808622C1:*; do
+      [[ -e "$d" ]] && dump_sysfs_dir "$d" "$(basename "$d")"
+    done
+    echo "--- ACPI touchpad/I2C/GPIO nodes ---"
+    for d in /sys/bus/acpi/devices/DLL* /sys/bus/acpi/devices/808622C1* /sys/bus/acpi/devices/SYN* /sys/bus/acpi/devices/ATML* /sys/bus/acpi/devices/INT33FF*; do
+      if [[ -e "$d" ]]; then
+        echo "  $(basename "$d"): path=$(read_attr "$d/path") hid=$(read_attr "$d/hid") status=$(read_attr "$d/status") modalias=$(read_attr "$d/modalias")"
+      fi
+    done
+
+    section "PCI RUNTIME PM & INTERRUPTS"
+    echo "--- PCI device power control ---"
+    for p in /sys/bus/pci/devices/*/power/control; do
+      local dev_dir dev_id cls
+      dev_dir="$(dirname "$(dirname "$p")")"
+      dev_id="$(basename "$dev_dir")"
+      cls="$(read_attr "$dev_dir/class")"
+      printf '  %s (%s): control=%s runtime_status=%s\n' \
+        "$dev_id" "$cls" "$(read_attr "$p")" "$(read_attr "$dev_dir/power/runtime_status")"
+    done
+    echo "--- /proc/interrupts (i8042 / i2c / 808622C1 / gpio) ---"
+    grep -iE "CPU0|i8042|i2c|808622C1|chv|gpio|hid|synaptics" /proc/interrupts 2>/dev/null || true
+
+    section "CUSTOM CONFIGS (MODPROBE / UDEV / SYSCTL / KERNEL PARAMS)"
+    grep -rnE "psmouse|i8042|synaptics|tm3096|i2c_hid|hid_rmi|i2c_designware|808622C1|DLL06AC|serio" \
+      /etc/modprobe.d /etc/udev/rules.d /etc/sysctl.d /etc/default/grub /boot/loader/entries 2>/dev/null || echo "  <no matching custom configs>"
+
+    section "KERNEL LOGS (CURRENT BOOT - FILTERED)"
+    if command -v journalctl >/dev/null 2>&1; then
+      journalctl -k -b --no-pager 2>&1 \
+        | grep -iE "touchpad|synaptics|tm3096|psmouse|serio|i8042|i2c|hid|dll06ac|808622c1|atml2000|syn060c|pinctrl|cherryview|irq|suspend|resume|PM:|ACPI Error|ACPI BIOS" \
+        || echo "  <no matching kernel log lines>"
+    else
+      echo "  <journalctl not available>"
+    fi
+
+    if command -v journalctl >/dev/null 2>&1; then
+      section "SYSTEMD SLEEP / POWER / UDEV JOURNAL (LAST 120 LINES)"
+      journalctl -b --no-pager -u systemd-suspend.service -u systemd-hibernate.service -u power-profiles-daemon.service -u thermald.service -u upower.service -u systemd-udevd.service 2>&1 \
+        | tail -n 120 || true
+    fi
+
+    if [[ "$USE_SUDO" -eq 1 || "$EUID" -eq 0 ]]; then
+      section "ROOT-ONLY DIAGNOSTICS"
+      local run_prefix=()
+      [[ "$EUID" -ne 0 ]] && run_prefix=(sudo)
+      echo "--- dmesg (filtered) ---"
+      "${run_prefix[@]}" dmesg -T 2>&1 \
+        | grep -iE "touchpad|synaptics|tm3096|psmouse|serio|i8042|i2c|hid|dll06ac|808622c1|pinctrl|suspend|resume|PM:" || true
+      echo "--- /sys/kernel/debug/devices_deferred ---"
+      "${run_prefix[@]}" cat /sys/kernel/debug/devices_deferred 2>&1 || true
+    fi
+  } > "$log_file"
+
+  echo "Saved touchpad log: $log_file"
+  echo "--- Quick Summary ---"
+  echo "  Input touchpad entries : $input_tp_count"
+  echo "  serio1 driver / PM     : $serio1_drv (control=$(read_attr /sys/bus/serio/devices/serio1/power/control), status=$(read_attr /sys/bus/serio/devices/serio1/power/runtime_status))"
+  if [[ -n "$i2c_tp_path" ]]; then
+    echo "  I2C touchpad ($(basename "$i2c_tp_path")): driver=$i2c_tp_drv, waiting_for_supplier=$(read_attr "$i2c_tp_path/waiting_for_supplier"), pm=$(read_attr "$i2c_tp_path/power/control")/$(read_attr "$i2c_tp_path/power/runtime_status")"
+  fi
+  echo "  I2C controller (808622C1:00): driver=$i2c_ctrl_drv, pm=$i2c_ctrl_pm_ctrl/$i2c_ctrl_pm_stat"
+  echo "  Power                  : AC=$ac_online, BAT=$bat_status ($bat_cap), profile=$power_prof"
+  echo "  Kernel error matches   : $i2c_err_count"
+  echo "Tip: Run 'touchpadlog --working' when it works, then 'touchpadlog --diff' after a failure."
+}
+
+case "$ACTION" in
+  collect) collect_snapshot ;;
+  list) list_logs ;;
+  latest) show_latest ;;
+  diff) diff_logs ;;
+  watch) watch_mode ;;
+esac
